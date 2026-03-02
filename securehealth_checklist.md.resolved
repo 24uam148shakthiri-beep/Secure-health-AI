@@ -1,0 +1,310 @@
+# SecureHealth AI — Implementation Checklist
+
+## Phase 1 — Backend Foundation
+
+1. **`backend/config.py`**
+   - Load JWT secret, Gemini API key, DB path, token expiry from environment variables or hardcoded defaults for dev.
+   - Export a single `Settings` object consumed by other modules.
+
+2. **`backend/database.py`**
+   - Create SQLAlchemy engine pointing at `securehealth.db`.
+   - Define `SessionLocal` factory and `Base` declarative base.
+   - Export a `get_db()` generator for dependency injection.
+
+3. **`backend/models.py`**
+   - Define ORM classes: `User`, `Patient`, `AccessLog`, `Alert`, `AgentCommand`, `SchemeMapping`.
+   - Match columns exactly to the DB schema in the plan.
+   - `User.is_locked`, `AccessLog.anomaly_score`, `Alert.auto_locked` are the three agent-writeable fields.
+
+4. **`backend/auth.py`**
+   - `hash_password(plain)` → bcrypt hash via passlib.
+   - `verify_password(plain, hashed)` → bool.
+   - `create_token(data)` → signed JWT with expiry.
+   - `decode_token(token)` → payload dict or raise 401.
+
+5. **`backend/deps.py`**
+   - `get_current_user(token, db)` → decode JWT, fetch User from DB, raise 401 if missing.
+   - `require_admin(user)` → raise 403 if role != admin.
+   - `require_doctor_or_admin(user)` → raise 403 if role is nurse.
+
+6. **`backend/main.py`**
+   - Instantiate FastAPI app, configure CORS (allow all origins for hackathon).
+   - Call `Base.metadata.create_all(engine)` on startup.
+   - Register all routers with their prefixes.
+   - Mount a `WebSocketManager` instance accessible app-wide via `app.state`.
+   - Define the WebSocket endpoint `ws/alerts` that the manager handles.
+
+---
+
+## Phase 2 — Routers
+
+7. **`backend/routers/auth_router.py`**
+   - `POST /auth/login`: accept email+password, verify against DB, return JWT + role.
+   - `GET /auth/me`: return current user info (name, role, department).
+
+8. **`backend/routers/users_router.py`** *(admin only)*
+   - `GET /users/`: list all users (exclude password_hash).
+   - `POST /users/`: create user with hashed password, role, department.
+   - `PATCH /users/{id}/lock`: flip `is_locked` between 0 and 1.
+   - `DELETE /users/{id}`: remove user record.
+
+9. **`backend/routers/patients_router.py`**
+   - `GET /patients/`: admins get all; doctors get only `assigned_doctor_id == me`.
+   - `GET /patients/{id}`: same scoping, 404 if out of scope.
+   - `POST /patients/`: admin only; create patient, accept scheme_eligible as JSON list.
+   - `GET /patients/risk-summary`: return aggregate de-identified stats (avg risk, count by ward, scheme eligibility %) scoped to caller's patients.
+
+10. **`backend/routers/logs_router.py`**
+    - `GET /logs/`: admin only; support query params for date range, user_id, action, flagged-only.
+    - `GET /logs/my`: return access logs for the current authenticated user.
+    - `POST /logs/` (internal use): write a new access log entry; called by other routers when a sensitive action occurs.
+
+11. **`backend/routers/alerts_router.py`**
+    - `GET /alerts/`: admin only; list all unresolved alerts sorted by created_at desc.
+    - `POST /alerts/{id}/resolve`: admin only; set `resolved = 1`.
+
+12. **`backend/routers/agents_router.py`**
+    - `POST /agents/threat-hunter/scan`: admin only; call `threat_hunter.scan()` with optional `ward` and `user_name` body params; return scan result.
+    - `POST /agents/threat-hunter/voice`: admin only; accept `transcript` string; parse command to extract intent and params; delegate to `scan()`.
+    - `GET /agents/threat-hunter/status`: return the last scan's result summary from `agent_commands`.
+    - `POST /agents/privacy-query/ask`: doctor/admin; accept `question` string; call `privacy_query.ask()`; return answer.
+    - `POST /agents/privacy-query/voice`: same but accepts `transcript`, maps to `ask()`.
+    - `GET /agents/commands`: admin only; list all agent command history.
+
+---
+
+## Phase 3 — Data + ML
+
+13. **`backend/data/maternal_schemes.py`**
+    - Define a list of scheme dicts: `MaatriNet`, `PMMVY`, `JSY`, `Janani Suraksha` with eligibility criteria (age range, state list, benefit amount).
+    - Export as `SCHEME_LIST` for use by seed script.
+
+14. **`backend/data/synthetic_logs.py`**
+    - `generate_normal_logs(users, patients, n)` → list of log dicts with realistic daytime timestamps, own patients, valid actions.
+    - `generate_suspicious_logs(users, patients, n)` → rapid multi-patient access, off-hours timestamps, role mismatches.
+    - `generate_critical_logs(users, patients, n)` → bulk EXPORT actions, impossible IP changes, middle-of-night bursts.
+    - Each function sets `flagged` appropriately (0, 1, 1).
+
+15. **`backend/data/seed_db.py`**
+    - Create DB tables via `Base.metadata.create_all`.
+    - Insert 3 admins, 10 doctors (varied departments), 15 nurses.
+    - Insert `SCHEME_LIST` into `scheme_mappings`.
+    - Insert 200 patients, randomly assigned to doctors, with state and scheme eligibility derived from `SCHEME_LIST`.
+    - Generate and insert 4200 normal + 600 suspicious + 200 critical logs.
+    - Print summary of inserted counts.
+
+16. **`backend/ml/feature_eng.py`**
+    - `extract_features(logs_df)` → DataFrame.
+    - Group logs by `user_id` over rolling 15-min windows.
+    - Compute all 9 features: `access_count`, `unique_patients`, `patient_to_action_ratio`, `off_hours_flag`, `export_count`, `ip_change_flag`, `weekend_flag`, `avg_actions_per_min`, `role_mismatch_flag`.
+    - Return a flat DataFrame with one row per user-window plus `user_id` and `flagged` label.
+
+17. **`backend/ml/trainer.py`**
+    - Load all rows from `access_logs` joined to `users` (for role).
+    - Call `extract_features()`.
+    - Split 80/20 train/test.
+    - Fit `StandardScaler` on train features.
+    - Train `GradientBoostingClassifier` on scaled features.
+    - Print test accuracy and classification report.
+    - Serialize scaler to `ml_models/scaler.pkl` and model to `ml_models/threat_model.pkl`.
+
+18. **`backend/ml/predictor.py`**
+    - Load both pkl files once at module import (module-level cache).
+    - `score_users(logs_df)` → call `extract_features()`, scale, predict proba, return list of `{user_id, anomaly_score, features}` dicts.
+
+---
+
+## Phase 4 — Agents
+
+19. **`backend/agents/gemini_client.py`**
+    - Initialize Gemini client using API key from config.
+    - `ask_gemini(system_prompt, context_text, user_question)` → string response.
+    - Use `gemini-1.5-flash` model.
+    - Keep retry logic minimal (one retry on timeout).
+
+20. **`backend/agents/threat_hunter.py`**
+    - `parse_voice_command(transcript)` → dict with keys `action` (scan/lock), `ward`, `user_name`, `user_id` using regex + keyword matching.
+    - `scan(db, ward_filter, user_name_filter, triggered_by_id, ws_manager)`:
+      - Pull last 2 hours of `access_logs` from DB (optionally filtered by ward via patient join).
+      - Convert to DataFrame, call `predictor.score_users()`.
+      - For each result, create `Alert` record: score >0.4 → medium, >0.7 → high, >0.9 → critical.
+      - Score >0.9: flip `user.is_locked = 1`, set `alert.auto_locked = 1`.
+      - Broadcast each new alert JSON over WebSocket via `ws_manager.broadcast()`.
+      - Write a summary row to `agent_commands`.
+      - Return dict: `alerts_created`, `users_locked`, `scan_duration_ms`.
+    - `lock_user(db, user_id, triggered_by_id)`: set `is_locked = 1`, create a manual alert, broadcast.
+
+21. **`backend/agents/privacy_query.py`**
+    - `build_context(db, requesting_user)`:
+      - Scope patient query by role (doctor → own patients, nurse → own ward, admin → all).
+      - Compute: total patients, avg risk score, risk bucket counts (low/med/high), scheme eligibility percentages, state distribution.
+      - Return context as a plain dict — **no patient names, no DOB, no Aadhaar**.
+    - `ask(db, question, requesting_user)`:
+      - Call `build_context()`.
+      - Serialize context to a readable string.
+      - Build system prompt emphasizing de-identification and HIPAA-aware tone.
+      - Call `gemini_client.ask_gemini()`.
+      - Log to `agent_commands` with `agent = "privacy_query"`.
+      - Return `{answer, context_summary, timestamp}`.
+
+---
+
+## Phase 5 — Frontend Core
+
+22. **Project scaffold**
+    - Init Vite + React project in `frontend/`.
+    - Install: `axios`, `react-router-dom`, `recharts` (for charts), Tailwind CSS + PostCSS.
+    - Configure `tailwind.config.js` to scan `src/**/*.{js,jsx}`.
+    - Set up `vite.config.js` with proxy: `/api → http://localhost:8000` and `/ws → ws://localhost:8000`.
+
+23. **`src/api/client.js`**
+    - Create axios instance with `baseURL = /api`.
+    - Request interceptor: attach `Authorization: Bearer <token>` from localStorage.
+    - Response interceptor: on 401, clear localStorage and redirect to `/`.
+
+24. **`src/contexts/AuthContext.jsx`**
+    - State: `user` (name, role, department), `token`.
+    - `login(email, password)`: call `/auth/login`, store token, set user from response.
+    - `logout()`: clear state + localStorage.
+    - `isAdmin()`, `isDoctor()`, `isNurse()` helpers.
+    - Wrap app in this context in `App.jsx`.
+
+25. **`src/hooks/useVoice.js`**
+    - Wrap `window.SpeechRecognition` (or `webkitSpeechRecognition`).
+    - `startListening(onResult, onEnd)` → begins continuous recognition, calls `onResult(transcript)` when final.
+    - `stopListening()` → abort recognition.
+    - Return `{ listening, startListening, stopListening, supported }`.
+
+26. **`src/hooks/useWebSocket.js`**
+    - Connect to `ws://localhost:8000/ws/alerts` on mount.
+    - On message: parse JSON, call `onMessage(data)` callback.
+    - Auto-reconnect on close with 3s delay.
+    - Return `{ connected, lastMessage }`.
+
+27. **`src/App.jsx`**
+    - Set up `react-router-dom` routes.
+    - `/` → `Login`
+    - `/admin` → `AdminDashboard` (guard: admin only)
+    - `/admin/threat-hunter` → `ThreatHunterPage`
+    - `/admin/audit-logs` → `AuditLogPage`
+    - `/doctor` → `DoctorDashboard`
+    - `/doctor/query` → `PrivacyQueryPage`
+    - `/nurse` → `NurseDashboard`
+    - Redirect unknown routes to `/`.
+
+---
+
+## Phase 6 — Frontend Pages + Components
+
+28. **`src/components/Navbar.jsx`**
+    - Show app name, current user name + role badge.
+    - Conditional nav links based on role (admin sees Threat Hunter, Audit Log; doctor sees Query; all see logout).
+    - Logout button clears auth context.
+
+29. **`src/pages/Login.jsx`**
+    - Email + password form, submit calls `auth.login()`.
+    - On success: redirect based on role (`/admin`, `/doctor`, `/nurse`).
+    - Show error message on failed login.
+
+30. **`src/components/StatWidget.jsx`**
+    - Accepts `label`, `value`, `icon`, `color` props.
+    - Displays a card with large number + label. Used across dashboards.
+
+31. **`src/pages/AdminDashboard.jsx`**
+    - Fetch: total users, open alerts count, logs-today count from `/logs/`, `/alerts/`, `/users/`.
+    - Display 3–4 `StatWidget` cards.
+    - Show last 5 unresolved alerts in a mini list with severity badges.
+    - Live: use `useWebSocket` to append new alerts to the list in real time.
+    - Nav links to Threat Hunter page and Audit Log page.
+
+32. **`src/components/VoiceInput.jsx`**
+    - Mic button using `useVoice`.
+    - While listening: button pulses, shows "Listening…" text.
+    - On result: calls `onTranscript(text)` prop.
+    - Show last recognized text below button.
+
+33. **`src/components/ThreatCard.jsx`**
+    - Display one alert: severity badge (color-coded), alert type, user flagged, timestamp, auto-locked indicator.
+    - Resolve button: calls `POST /alerts/{id}/resolve`, hides card on success.
+
+34. **`src/pages/ThreatHunterPage.jsx`**
+    - `VoiceInput` component at top — on transcript, POST to `/agents/threat-hunter/voice`.
+    - Manual "Run Full Scan" button — POST to `/agents/threat-hunter/scan`.
+    - Show scan status: idle / scanning / done with summary (alerts created, users locked).
+    - Live alert feed using `useWebSocket` — new `ThreatCard`s prepend to the list.
+    - Filter bar: by severity, by date.
+
+35. **`src/components/LogTable.jsx`**
+    - Accepts `logs` array prop.
+    - Sortable columns: timestamp, user, action, resource, anomaly score.
+    - `flagged = 1` rows highlighted in amber.
+    - `anomaly_score > 0.7` rows highlighted in red.
+    - Pagination: 50 rows per page.
+
+36. **`src/pages/AuditLogPage.jsx`**
+    - Filter controls: date range pickers, role dropdown, action type dropdown, "Flagged only" toggle.
+    - Fetch `/logs/` with filter params on change.
+    - Render `LogTable` with results.
+    - "Export CSV" button: client-side convert logs array to CSV and trigger download.
+
+37. **`src/components/RiskChart.jsx`**
+    - Accept `data` prop: `[{bucket: "low", count: N}, ...]`.
+    - Render a `recharts` PieChart or BarChart showing risk distribution.
+
+38. **`src/pages/DoctorDashboard.jsx`**
+    - Fetch `/patients/` (auto-scoped to own patients by backend).
+    - Show patient count, avg risk score (from `/patients/risk-summary`), scheme eligibility summary.
+    - `RiskChart` with risk distribution.
+    - List of assigned patients: name, ward, risk badge, scheme badges.
+    - Link to Privacy Query page.
+
+39. **`src/components/QueryChat.jsx`**
+    - Accept `messages` array (role: user/agent, text) and `onSend(text)` prop.
+    - Render chat bubbles.
+    - Text input + send button at bottom.
+    - "Agent is thinking…" loading state while awaiting response.
+
+40. **`src/pages/PrivacyQueryPage.jsx`**
+    - `VoiceInput` at top — on transcript, send as query.
+    - `QueryChat` for the conversation history.
+    - On send: POST to `/agents/privacy-query/ask` or `/voice`, append user message + agent response to history.
+    - Sidebar: last 5 queries from `/agents/commands` (filtered to privacy_query agent, current user).
+
+41. **`src/pages/NurseDashboard.jsx`**
+    - Fetch `/patients/` (backend scopes to own ward).
+    - Show ward patient count, high-risk count.
+    - Simple table of patients with ward and risk badge.
+    - Fetch `/logs/my` — show own recent actions.
+
+---
+
+## Phase 7 — Polish + Demo Prep
+
+42. **WebSocket broadcast in `main.py`**
+    - Implement `WebSocketManager`: keeps a list of active connections.
+    - `connect(ws)`, `disconnect(ws)`, `broadcast(message_dict)` methods.
+    - The `/ws/alerts` endpoint registers and deregisters connections.
+    - `threat_hunter.scan()` calls `ws_manager.broadcast()` for each alert.
+
+43. **One-command setup script**
+    - `backend/setup.sh` (or `setup.bat`): run `seed_db.py` then `trainer.py` in sequence.
+    - Confirm `ml_models/` directory is created before saving pkl files.
+
+44. **requirements.txt**
+    - Pin: `fastapi`, `uvicorn`, `sqlalchemy`, `passlib[bcrypt]`, `python-jose[cryptography]`, `scikit-learn`, `pandas`, `numpy`, `google-generativeai`, `python-multipart`.
+
+45. **`package.json` scripts**
+    - `dev`: `vite`
+    - `build`: `vite build`
+    - `preview`: `vite preview`
+
+46. **Demo credentials in README**
+    - List one admin account, one doctor, one nurse (email + password) seeded by `seed_db.py`.
+    - Include: how to start backend (`uvicorn backend.main:app --reload`), how to start frontend (`npm run dev`), how to seed + train.
+
+47. **Final check: no AI smell**
+    - Remove any unused imports.
+    - Rename any variable that looks auto-generated (e.g., `result_data` → `hits`, `response_text` → `reply`).
+    - Ensure no file has a module-level docstring.
+    - Verify no function has a docstring that describes what it does.
+    - Check that error messages are terse, not polished ("invalid token", not "The provided authentication token is invalid or has expired").
